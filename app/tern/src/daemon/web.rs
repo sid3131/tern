@@ -5,13 +5,17 @@
 //! - `GET /` and the files under it: the web client. A release build
 //!   (`cfg(stencil_shipping)`) serves a shell built into it (its page, web
 //!   manifest and icons) completed from this release's files on the build
-//!   service: on the first request it fetches the release's signed manifest
+//!   service: as `serve` starts (and on request if not yet ready), it fetches
+//!   the release's signed manifest
 //!   (`{build_url}/web/tern/{version}/tern-build-manifest.txt`, verified as the
-//!   updater verifies it, [`crate::signed`]), downloads the JS glue
-//!   (`stencil_tern_web.js`) checked against the manifest's size and SHA-256,
-//!   and pins the page's wasm (`stencil_tern_web_bg.wasm`, loaded from the
-//!   build service) to the manifest's SHA-256 as its Subresource Integrity, so
-//!   a tampered download does not run with the page's token. The verified shell
+//!   updater verifies it, [`crate::signed`]), takes the JS glue
+//!   (`stencil_tern_web.js`) and wasm (`stencil_tern_web_bg.wasm`) it lists
+//!   from [`cache_root`] when they match it, else downloads them, and serves
+//!   both with their SHA-256 as `ETag`; the page's wasm link is pinned to that
+//!   digest (Subresource Integrity), so a tampered file does not run with the
+//!   page's token. While the build service can't be reached, the copy on disk
+//!   (its signature verified again) serves; a release the service says is gone
+//!   does not. Other releases' copies go after a week. Once verified, the shell
 //!   is kept for the process; when getting it fails, requests for the client
 //!   answer why (and the operator's log says so) and one at least
 //!   [`SHELL_RETRY`] after the last attempt tries again. A development build
@@ -132,8 +136,8 @@ const NO_CLIENT: &str =
 	"No web client here: build it with `just tern-web`, or pass --assets DIR.\n";
 /// The web client's page.
 const INDEX: &str = include_str!("../../../tern-web/index.html");
-/// The page's link to the wasm beside it, which the built-in shell points at
-/// the build service.
+/// The page's link to the wasm beside it, which the built-in shell pins to
+/// the release's wasm.
 const WASM_LINK: &str = r#"href="pkg/stencil_tern_web_bg.wasm""#;
 /// The build service target the web client's files are published for
 /// (`.github/workflows/tern.yml`'s publish, `tools/build/upload.sh`).
@@ -141,15 +145,25 @@ const WEB_TARGET: &str = "web-wasm32";
 /// The web client's JS glue, which the built-in shell serves at
 /// `/pkg/stencil_tern_web.js`.
 const GLUE: &str = "stencil_tern_web.js";
-/// The web client's wasm, which the built-in shell's page loads from the
-/// build service.
+/// The web client's wasm, which the built-in shell serves at
+/// `/pkg/stencil_tern_web_bg.wasm`.
 const WASM: &str = "stencil_tern_web_bg.wasm";
+/// The signed manifest and its signature as [`cache_root`] keeps them.
+const CACHED_MANIFEST: &str = "tern-build-manifest.txt";
+/// The signature beside [`CACHED_MANIFEST`].
+const CACHED_SIGNATURE: &str = "tern-build-manifest.txt.sig";
+/// The prefix of a release's directory in [`cache_root`].
+const CACHE_PREFIX: &str = "tern-";
+/// How long another release's directory in [`cache_root`] stays after its
+/// manifest was last fetched.
+const CACHE_KEEP: Duration = Duration::from_hours(7 * 24);
 /// The manifest template; the bootstrap selects a localized description.
 const MANIFEST: &str = include_str!("../../../tern-web/manifest.webmanifest");
 /// Browser shell copy shared by the two Wasm hosts.
 const BOOTSTRAP_COPY: &str = include_str!("../../../tern-web/bootstrap.json");
-/// The built-in shell's files beside its page (`/` and `/index.html`) and
-/// its JS glue (`/pkg/stencil_tern_web.js`), by path.
+/// The built-in shell's files beside its page (`/` and `/index.html`), its JS
+/// glue (`/pkg/stencil_tern_web.js`) and its wasm
+/// (`/pkg/stencil_tern_web_bg.wasm`), by path.
 const SHELL: [(&str, &[u8]); 9] = [
 	("/manifest.webmanifest", MANIFEST.as_bytes()),
 	("/bootstrap.json", BOOTSTRAP_COPY.as_bytes()),
@@ -339,6 +353,22 @@ fn serve_main(args: &[String]) -> ExitCode {
 		pending: AtomicUsize::new(0),
 		fonts: fonts::Fonts::new(),
 	});
+	if matches!(server.client, Client::Shell(_)) {
+		// The client is there, and kept on disk, before the first browser asks.
+		let server = Arc::clone(&server);
+		let started = stencil_thread::blocking::run_long(
+			"tern-web-client",
+			stencil_thread::Qos::User,
+			move || {
+				if let Client::Shell(source) = &server.client {
+					source.warm();
+				}
+			},
+		);
+		if let Err(error) = started {
+			tracing::warn!(%error, "cannot get the web client ahead of the first request");
+		}
+	}
 	let (done, stopped) = flume::bounded(1);
 	stencil_os::io(stencil_thread::Qos::User).spawn(async move {
 		if let Err(error) = accept(server, listener).await {
@@ -385,34 +415,45 @@ enum Client {
 	/// beside this executable's directory.
 	Dir(PathBuf),
 	/// The shell built into this executable, completed from this release's
-	/// files on the build service on first need.
-	Shell(ShellSource),
+	/// files on the build service (warmed on startup or fetched on request).
+	Shell(Box<ShellSource>),
 }
 
-/// This release's built-in shell on the build service: got on first need
-/// and kept once verified; after a failure, its reason answers until
-/// `retry` has passed since the attempt, then a request tries again.
+/// This release's built-in shell on the build service: warmed on startup (or
+/// got on request) and kept once verified; after a failure, its reason answers
+/// until `retry` has passed since the attempt, then a request tries again.
 struct ShellSource {
 	/// The build service.
 	base:    String,
 	/// The release.
 	version: &'static str,
+	/// Where verified releases are kept between runs ([`cache_root`]), if
+	/// anywhere.
+	cache:   Option<PathBuf>,
 	/// How long after a failed attempt the next may start.
 	retry:   Duration,
 	/// The verified shell.
 	shell:   OnceLock<Shell>,
+	/// Requests currently waiting on `failed` for an in-flight attempt.
+	waiters: AtomicUsize,
 	/// When the last attempt failed and the answer saying why; held while an
 	/// attempt runs, so requests meanwhile wait for its outcome.
 	failed:  parking_lot::Mutex<Option<(Instant, Bytes)>>,
 }
 
 /// The built-in shell of a release: its page, the wasm link pinned to the
-/// release's wasm on the build service, and its JS glue.
+/// release's wasm, its JS glue and its wasm.
 struct Shell {
 	/// The page.
-	index: Bytes,
+	index:       Bytes,
 	/// The JS glue, as the release's signed manifest lists it.
-	glue:  Bytes,
+	glue:        Bytes,
+	/// The glue's SHA-256, lowercase hex.
+	glue_sha256: String,
+	/// The wasm, as the release's signed manifest lists it.
+	wasm:        Bytes,
+	/// The wasm's SHA-256, lowercase hex.
+	wasm_sha256: String,
 }
 
 impl Client {
@@ -420,7 +461,12 @@ impl Client {
 	/// in a development build the directory `just tern-web` builds.
 	fn builtin() -> Self {
 		if cfg!(stencil_shipping) {
-			Self::Shell(ShellSource::new(crate::update::build_url(), crate::VERSION, SHELL_RETRY))
+			Self::Shell(Box::new(ShellSource::new(
+				crate::update::build_url(),
+				crate::VERSION,
+				cache_root(),
+				SHELL_RETRY,
+			)))
 		} else {
 			Self::Dir(default_assets())
 		}
@@ -431,15 +477,101 @@ impl Client {
 	fn source(&self) -> String {
 		match self {
 			Self::Dir(dir) => dir.display().to_string(),
-			Self::Shell(source) => wasm_url(&source.base, source.version),
+			Self::Shell(source) => {
+				let url = wasm_url(&source.base, source.version);
+				match &source.cache {
+					Some(cache) => {
+						format!(
+							"{url} (kept in {})",
+							cache.join(cache_dir_name(source.version)).display()
+						)
+					},
+					None => url,
+				}
+			},
 		}
 	}
 }
 
+/// Where the built-in shell keeps verified releases of the web client between
+/// runs: `web/` in Tern's cache directory.
+fn cache_root() -> Option<PathBuf> {
+	stencil_os::user::Env::current()
+		.cache_dir("Tern")
+		.map(|dir| dir.join("web"))
+}
+
+/// The directory of Tern `version` in [`cache_root`]: one path segment,
+/// whatever the version says.
+fn cache_dir_name(version: &str) -> String {
+	let version: String = version
+		.chars()
+		.map(|c| {
+			if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-') {
+				c
+			} else {
+				'_'
+			}
+		})
+		.collect();
+	format!("{CACHE_PREFIX}{version}")
+}
+
 impl ShellSource {
-	/// Tern `version`'s shell on the build service at `base`, not yet got.
-	const fn new(base: String, version: &'static str, retry: Duration) -> Self {
-		Self { base, version, retry, shell: OnceLock::new(), failed: parking_lot::Mutex::new(None) }
+	/// Tern `version`'s shell on the build service at `base`, kept in
+	/// `cache`, not yet got.
+	const fn new(
+		base: String,
+		version: &'static str,
+		cache: Option<PathBuf>,
+		retry: Duration,
+	) -> Self {
+		Self {
+			base,
+			version,
+			cache,
+			retry,
+			shell: OnceLock::new(),
+			waiters: AtomicUsize::new(0),
+			failed: parking_lot::Mutex::new(None),
+		}
+	}
+
+	/// Formats, logs and returns the browser-facing refusal for `why`.
+	fn refusal(&self, why: &signed::Refusal) -> Bytes {
+		let message = format!(
+			"No web client here: Tern {}'s web client on {} was refused: {why}. Pass --assets DIR to \
+			 serve one.",
+			self.version, self.base
+		);
+		tracing::warn!(error = %why, "built-in web client unavailable");
+		log(None, &message);
+		Bytes::from(format!("{message}\n"))
+	}
+
+	/// Gets the shell ahead of the first request, as `serve` starts: a failure
+	/// is only logged when no request is already waiting, so a later request
+	/// tries again at once, while a waiting request gets the refusal without
+	/// repeating the attempt immediately.
+	fn warm(&self) {
+		if self.shell.get().is_some() {
+			return;
+		}
+		let mut failed = self.failed.lock();
+		if self.shell.get().is_some() {
+			return;
+		}
+		match fetch_shell(&self.base, self.version, self.cache.as_deref()) {
+			Ok(shell) => {
+				*failed = None;
+				self.shell.get_or_init(|| shell);
+			},
+			Err(error) if self.waiters.load(Ordering::Acquire) > 0 => {
+				let answer = self.refusal(&error);
+				*failed = Some((Instant::now(), answer));
+			},
+			Err(error) => tracing::info!(%error, "built-in web client not got yet"),
+		}
 	}
 
 	/// The shell ([`fetch_shell`]), or the answer to a request for the client
@@ -449,7 +581,9 @@ impl ShellSource {
 		if let Some(shell) = self.shell.get() {
 			return Ok(shell);
 		}
+		self.waiters.fetch_add(1, Ordering::AcqRel);
 		let mut failed = self.failed.lock();
+		self.waiters.fetch_sub(1, Ordering::AcqRel);
 		// Got while this request waited for another's attempt.
 		if let Some(shell) = self.shell.get() {
 			return Ok(shell);
@@ -459,20 +593,13 @@ impl ShellSource {
 		{
 			return Err(why.clone());
 		}
-		match fetch_shell(&self.base, self.version) {
+		match fetch_shell(&self.base, self.version, self.cache.as_deref()) {
 			Ok(shell) => {
 				*failed = None;
 				Ok(self.shell.get_or_init(|| shell))
 			},
 			Err(why) => {
-				let message = format!(
-					"No web client here: Tern {}'s web client on {} was refused: {why}. Pass --assets \
-					 DIR to serve one.",
-					self.version, self.base
-				);
-				tracing::warn!(error = %why, "built-in web client unavailable");
-				log(None, &message);
-				let answer = Bytes::from(format!("{message}\n"));
+				let answer = self.refusal(&why);
 				*failed = Some((Instant::now(), answer.clone()));
 				Err(answer)
 			},
@@ -480,17 +607,174 @@ impl ShellSource {
 	}
 }
 
-/// Tern `version`'s shell from the build service at `base`: its signed
-/// manifest fetched and verified once, the JS glue it lists downloaded and
-/// checked against it, and the page pinned to the wasm it lists.
+/// Tern `version`'s shell: the signed manifest from `base` (else, when `base`
+/// can't be reached, the verified copy in `cache`), the glue and wasm it lists
+/// from `cache` or downloaded, and the page pinned to the wasm. Failing to
+/// write the cache only costs the next run a download.
 ///
 /// # Errors
 /// Why the release's web client isn't taken.
-fn fetch_shell(base: &str, version: &str) -> Result<Shell, signed::Refusal> {
-	let manifest = signed::manifest(base, "tern", version)?;
-	let (glue, wasm) = web_files(&manifest, version)?;
-	let glue = signed::download(base, "tern", version, glue)?;
-	Ok(Shell { index: shell_page(base, version, wasm).into(), glue: glue.into() })
+fn fetch_shell(base: &str, version: &str, cache: Option<&Path>) -> Result<Shell, signed::Refusal> {
+	let dir = cache.map(|root| root.join(cache_dir_name(version)));
+	let fetched = signed::manifest_bytes(base, "tern", version).and_then(|(bytes, signature)| {
+		signed::verify(&bytes, &signature).map(|manifest| (manifest, bytes, signature))
+	});
+	let (manifest, bytes, signature) = match fetched {
+		Ok(verified) => verified,
+		Err(why @ signed::Refusal::Fetch(_)) => {
+			if let Some(shell) = dir.as_deref().and_then(|dir| cached_shell(dir, version)) {
+				tracing::warn!(error = %why, "serving the web client kept on disk");
+				return Ok(shell);
+			}
+			return Err(why);
+		},
+		Err(why) => return Err(why),
+	};
+	let (glue_file, wasm_file) = web_files(&manifest, version)?;
+	let take = |file: &signed::File| -> Result<(Vec<u8>, bool), signed::Refusal> {
+		if let Some(bytes) = dir.as_deref().and_then(|dir| cached_file(dir, file)) {
+			return Ok((bytes, false));
+		}
+		let mut bytes = signed::download(base, "tern", version, file)?;
+		bytes.shrink_to_fit();
+		Ok((bytes, true))
+	};
+	let (glue, glue_new) = take(glue_file)?;
+	let (wasm, wasm_new) = take(wasm_file)?;
+	if let Some(dir) = &dir {
+		// Only once both are got and written (an offline run keeps a set that
+		// matches), the files before the signature and manifest naming them.
+		let kept_files = (!glue_new || keep(dir, &glue_file.name, &glue))
+			&& (!wasm_new || keep(dir, &wasm_file.name, &wasm));
+		if kept_files && keep(dir, CACHED_SIGNATURE, &signature) && keep(dir, CACHED_MANIFEST, &bytes)
+		{
+			prune(dir, CACHE_KEEP);
+		}
+	}
+	Ok(shell_from(glue_file, wasm_file, glue, wasm))
+}
+
+/// Assembles a verified [`Shell`] from its manifest entries and checked bytes.
+fn shell_from(
+	glue_file: &signed::File,
+	wasm_file: &signed::File,
+	glue: Vec<u8>,
+	wasm: Vec<u8>,
+) -> Shell {
+	Shell {
+		index:       shell_page(wasm_file).into(),
+		glue:        glue.into(),
+		glue_sha256: glue_file.sha256.clone(),
+		wasm:        wasm.into(),
+		wasm_sha256: wasm_file.sha256.clone(),
+	}
+}
+
+/// The shell kept in `dir`, its manifest signature and both files verified
+/// again, if it is Tern `version`'s web client.
+fn cached_shell(dir: &Path, version: &str) -> Option<Shell> {
+	let bytes = read_at_most(&dir.join(CACHED_MANIFEST), signed::MANIFEST_MAX)?;
+	let signature = read_at_most(&dir.join(CACHED_SIGNATURE), signed::SIGNATURE_MAX)?;
+	let manifest = signed::verify(&bytes, &signature)
+		.inspect_err(|error| tracing::warn!(%error, "the web client kept on disk is refused"))
+		.ok()?;
+	let (glue_file, wasm_file) = web_files(&manifest, version).ok()?;
+	let glue = cached_file(dir, glue_file)?;
+	let wasm = cached_file(dir, wasm_file)?;
+	Some(shell_from(glue_file, wasm_file, glue, wasm))
+}
+
+/// The copy of `file` kept in `dir`, if it matches `file`'s size and SHA-256.
+fn cached_file(dir: &Path, file: &signed::File) -> Option<Vec<u8>> {
+	let opened = File::open(dir.join(&file.name)).ok()?;
+	let meta = opened.metadata().ok()?;
+	if !meta.is_file() || meta.len() != file.size {
+		return None;
+	}
+	let bytes = read_file_at_most(opened, file.size, Some(file.size))?;
+	file.check(&bytes).ok()?;
+	Some(bytes)
+}
+
+/// The file at `path`, unless it is larger than `max` bytes or can't be read.
+fn read_at_most(path: &Path, max: u64) -> Option<Vec<u8>> {
+	let opened = File::open(path).ok()?;
+	let meta = opened.metadata().ok()?;
+	if !meta.is_file() || meta.len() > max {
+		return None;
+	}
+	read_file_at_most(opened, max, Some(meta.len()))
+}
+
+/// Reads at most `max` bytes from `file`, returning `None` if it is larger.
+fn read_file_at_most(file: File, max: u64, hint: Option<u64>) -> Option<Vec<u8>> {
+	let capacity = hint
+		.and_then(|n| usize::try_from(n.min(max)).ok())
+		.unwrap_or(0);
+	let mut bytes = Vec::with_capacity(capacity);
+	file
+		.take(max.saturating_add(1))
+		.read_to_end(&mut bytes)
+		.ok()?;
+	if bytes.len() as u64 > max {
+		return None;
+	}
+	bytes.shrink_to_fit();
+	Some(bytes)
+}
+
+/// Writes `bytes` to `dir/name` by write-then-rename, returning whether it
+/// succeeded (a failure is logged).
+fn keep(dir: &Path, name: &str, bytes: &[u8]) -> bool {
+	// Named for this process, so two servers never write into one file.
+	let staged = dir.join(format!(".{name}.{}", std::process::id()));
+	let write = || -> io::Result<()> {
+		fs::create_dir_all(dir)?;
+		let mut file = File::create(&staged)?;
+		file.write_all(bytes)?;
+		file.sync_all()?;
+		drop(file);
+		fs::rename(&staged, dir.join(name))
+	};
+	if let Err(error) = write() {
+		let _ = fs::remove_file(&staged);
+		tracing::warn!(%error, dir = %dir.display(), name, "cannot keep the web client on disk");
+		return false;
+	}
+	true
+}
+
+/// Removes the other releases beside `dir` whose manifest (else directory)
+/// is older than `after`.
+fn prune(dir: &Path, after: Duration) {
+	let (Some(root), Some(own)) = (dir.parent(), dir.file_name()) else {
+		return;
+	};
+	let Ok(entries) = fs::read_dir(root) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		let name = entry.file_name();
+		let release = name
+			.to_str()
+			.is_some_and(|name| name.starts_with(CACHE_PREFIX));
+		if !release || name == own || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+			continue;
+		}
+		let kept = fs::metadata(entry.path().join(CACHED_MANIFEST))
+			.or_else(|_| entry.metadata())
+			.and_then(|meta| meta.modified());
+		let stale = kept
+			.ok()
+			.and_then(|at| at.elapsed().ok())
+			.is_some_and(|age| age >= after);
+		if !stale {
+			continue;
+		}
+		if let Err(error) = fs::remove_dir_all(entry.path()) {
+			tracing::warn!(%error, path = %entry.path().display(), "cannot remove an old web client");
+		}
+	}
 }
 
 /// The JS glue and the wasm `manifest`, Tern `version`'s, lists.
@@ -506,10 +790,9 @@ fn web_files<'m>(
 	Ok((manifest.file(wanted(GLUE))?, manifest.file(wanted(WASM))?))
 }
 
-/// The built-in shell's page for Tern `version` on the build service at
-/// `base`: its wasm link pinned to `wasm`, the manifest's.
-fn shell_page(base: &str, version: &str, wasm: &signed::File) -> String {
-	pin_wasm(INDEX, &wasm_url(base, version), &sri(&wasm.sha256))
+/// The built-in shell's page, its local wasm link pinned to `wasm`.
+fn shell_page(wasm: &signed::File) -> String {
+	pin_wasm(INDEX, &format!("pkg/{WASM}"), &sri(&wasm.sha256))
 }
 
 /// The Subresource Integrity of the file whose SHA-256 is `sha256`, lowercase
@@ -941,12 +1224,16 @@ fn serve_file(root: &Path, head: &Head) -> io::Result<Response> {
 }
 
 /// Serves the built-in shell's file `head` names: its page at `/` and
-/// `/index.html`, its glue at `/pkg/stencil_tern_web.js`, else one [`SHELL`]
-/// lists.
+/// `/index.html`, its glue and wasm under `/pkg/` ([`send_tagged`]), else one
+/// [`SHELL`] lists.
 fn serve_shell(shell: &Shell, head: &Head) -> Response {
+	match head.path.strip_prefix("/pkg/") {
+		Some(GLUE) => return send_tagged(GLUE, &shell.glue, &shell.glue_sha256, head),
+		Some(WASM) => return send_tagged(WASM, &shell.wasm, &shell.wasm_sha256, head),
+		_ => {},
+	}
 	let (name, body) = match head.path.as_str() {
 		"/" | "/index.html" => ("/index.html", shell.index.clone()),
-		path if path.strip_prefix("/pkg/") == Some(GLUE) => (GLUE, shell.glue.clone()),
 		path => match SHELL.iter().find(|(name, _)| *name == path) {
 			Some(&(name, body)) => (name, Bytes::from_static(body)),
 			None => return respond("404 Not Found", "", "Not found\n"),
@@ -954,6 +1241,31 @@ fn serve_shell(shell: &Shell, head: &Head) -> Response {
 	};
 	let kind = stencil_filetype::http_content_type(Path::new(name));
 	send(kind, "Cache-Control: no-cache\r\n", body.len() as u64, Body::Bytes(body), head)
+}
+
+/// Answers `head` with the file `name`, `body`, tagged with its SHA-256:
+/// `304 Not Modified` when `If-None-Match` names that tag.
+fn send_tagged(name: &str, body: &Bytes, sha256: &str, head: &Head) -> Response {
+	let tag = format!("\"{sha256}\"");
+	let headers = format!("Cache-Control: no-cache\r\nETag: {tag}\r\n");
+	let known = head
+		.headers
+		.iter()
+		.filter(|(n, _)| n == "if-none-match")
+		.flat_map(|(_, tags)| tags.split(','))
+		.map(|t| {
+			let t = t.trim();
+			t.strip_prefix("W/").unwrap_or(t)
+		})
+		.any(|t| t == tag || t == "*");
+	if known {
+		return Response {
+			head: format!("HTTP/1.1 304 Not Modified\r\n{headers}Connection: close\r\n\r\n"),
+			body: None,
+		};
+	}
+	let kind = stencil_filetype::http_content_type(Path::new(name));
+	send(kind, &headers, body.len() as u64, Body::Bytes(body.clone()), head)
 }
 
 /// Answers `head` with `len` bytes of `body` (none for `HEAD`) of media
@@ -1317,15 +1629,26 @@ mod tests {
 	}
 
 	#[test]
-	fn the_built_in_shell_pins_the_pages_wasm_link_to_the_build_service() {
+	fn the_built_in_shell_pins_the_pages_wasm_link_to_the_wasm_it_serves() {
 		assert_eq!(INDEX.matches(WASM_LINK).count(), 1, "index.html links its wasm once");
-		let url = wasm_url("https://build.stencil.so", "1.2.3");
-		assert_eq!(url, "https://build.stencil.so/web/tern/1.2.3/stencil_tern_web_bg.wasm");
-		let page = pin_wasm(INDEX, &url, "sha384-abc");
-		assert!(!page.contains(WASM_LINK));
+		let wasm = signed::File {
+			name:   WASM.into(),
+			target: WEB_TARGET.into(),
+			size:   0,
+			sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+		};
+		let page = shell_page(&wasm);
 		assert!(page.contains(
-			r#"<link id="wasm" rel="preload" as="fetch" crossorigin href="https://build.stencil.so/web/tern/1.2.3/stencil_tern_web_bg.wasm" integrity="sha384-abc">"#
+			r#"<link id="wasm" rel="preload" as="fetch" crossorigin href="pkg/stencil_tern_web_bg.wasm" integrity="sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=">"#
 		));
+	}
+
+	#[test]
+	fn a_release_keeps_one_directory_in_the_cache_whatever_its_version_says() {
+		assert_eq!(cache_dir_name("1.2.3"), "tern-1.2.3");
+		assert_eq!(cache_dir_name("1.2.3+abc"), "tern-1.2.3+abc");
+		assert_eq!(cache_dir_name("../x/y"), "tern-.._x_y");
+		assert_eq!(cache_dir_name(".."), "tern-..");
 	}
 
 	#[tokio::test(flavor = "current_thread")]
@@ -1440,7 +1763,8 @@ mod tests {
 		(base, routes)
 	}
 
-	/// The routes of Tern 1.2.3's signed web client, its glue `glue`.
+	/// The routes of Tern 1.2.3's signed web client, its glue `glue` and its
+	/// wasm `wasm`.
 	fn web_release(glue: &[u8], wasm: &[u8]) -> HashMap<String, Vec<u8>> {
 		let manifest = tern_manifest(&[(GLUE, WEB_TARGET, glue), (WASM, WEB_TARGET, wasm)]);
 		let dir = "/web/tern/1.2.3";
@@ -1448,7 +1772,14 @@ mod tests {
 			(format!("{dir}/tern-build-manifest.txt.sig"), crate::signed::tests::sign(&manifest)),
 			(format!("{dir}/tern-build-manifest.txt"), manifest),
 			(format!("{dir}/{GLUE}"), glue.to_vec()),
+			(format!("{dir}/{WASM}"), wasm.to_vec()),
 		])
+	}
+
+	/// The response to the request `text`, a head, from `shell`.
+	async fn shell_response(shell: &Shell, text: &str) -> Response {
+		let head = read_head(&mut text.as_bytes()).await.expect("a head");
+		serve_shell(shell, &head)
 	}
 
 	#[test]
@@ -1488,15 +1819,16 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "current_thread")]
-	async fn a_release_shell_takes_the_verified_glue_and_pins_the_listed_wasm() {
+	async fn a_release_shell_takes_the_verified_glue_and_wasm_and_pins_the_wasm() {
 		let (glue, wasm) = (b"export default function init() {}\n".as_slice(), b"\0asm".as_slice());
 		let dir = "/web/tern/1.2.3";
 		let (base, routes) = build_service(web_release(glue, wasm));
-		let shell = fetch_shell(&base, "1.2.3").expect("the shell");
+		let shell = fetch_shell(&base, "1.2.3", None).expect("the shell");
 		assert_eq!(&shell.glue[..], glue);
+		assert_eq!(&shell.wasm[..], wasm);
 		let page = std::str::from_utf8(&shell.index).expect("utf-8");
 		assert!(page.contains(&format!(
-			r#"href="{base}{dir}/{WASM}" integrity="sha256-{}""#,
+			r#"href="pkg/{WASM}" integrity="sha256-{}""#,
 			STANDARD.encode(<sha2::Sha256 as sha2::Digest>::digest(wasm))
 		)));
 		let request = b"GET /pkg/stencil_tern_web.js HTTP/1.1\r\n\r\n";
@@ -1514,19 +1846,287 @@ mod tests {
 		for bad in [tampered, [glue, b"//"].concat(), glue[1..].to_vec()] {
 			routes.lock().insert(format!("{dir}/{GLUE}"), bad.clone());
 			assert_eq!(
-				fetch_shell(&base, "1.2.3").err(),
+				fetch_shell(&base, "1.2.3", None).err(),
 				Some(signed::Refusal::Mismatch(GLUE.into())),
 				"glue {bad:?}"
 			);
 		}
+		routes.lock().insert(format!("{dir}/{GLUE}"), glue.to_vec());
+		routes
+			.lock()
+			.insert(format!("{dir}/{WASM}"), b"\0asn".to_vec());
+		assert_eq!(
+			fetch_shell(&base, "1.2.3", None).err(),
+			Some(signed::Refusal::Mismatch(WASM.into()))
+		);
 		routes.lock().clear();
-		assert_eq!(fetch_shell(&base, "1.2.3").err(), Some(signed::Refusal::Absent));
+		assert_eq!(fetch_shell(&base, "1.2.3", None).err(), Some(signed::Refusal::Absent));
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn the_wasm_and_glue_are_served_tagged_with_their_sha256() {
+		let (base, _routes) = build_service(web_release(b"glue", b"\0asm"));
+		let shell = fetch_shell(&base, "1.2.3", None).expect("the shell");
+		let tag = format!("\"{}\"", shell.wasm_sha256);
+		let response =
+			shell_response(&shell, "GET /pkg/stencil_tern_web_bg.wasm HTTP/1.1\r\n\r\n").await;
+		assert!(response.head.starts_with("HTTP/1.1 200"));
+		assert!(response.head.contains("Content-Type: application/wasm\r\n"));
+		assert!(response.head.contains(&format!("ETag: {tag}\r\n")));
+		assert!(matches!(response.body, Some(Body::Bytes(body)) if &body[..] == b"\0asm"));
+		for known in [tag.clone(), format!("W/{tag}, \"other\""), "*".into()] {
+			let request =
+				format!("GET /pkg/stencil_tern_web_bg.wasm HTTP/1.1\r\nIf-None-Match: {known}\r\n\r\n");
+			let response = shell_response(&shell, &request).await;
+			assert!(response.head.starts_with("HTTP/1.1 304"), "{known}");
+			assert!(response.head.contains(&format!("ETag: {tag}\r\n")));
+			assert!(response.body.is_none());
+		}
+		let stale = "GET /pkg/stencil_tern_web_bg.wasm HTTP/1.1\r\nIf-None-Match: \"old\"\r\n\r\n";
+		assert!(
+			shell_response(&shell, stale)
+				.await
+				.head
+				.starts_with("HTTP/1.1 200")
+		);
+		let double_weak =
+			format!("GET /pkg/stencil_tern_web_bg.wasm HTTP/1.1\r\nIf-None-Match: W/W/{tag}\r\n\r\n");
+		assert!(
+			shell_response(&shell, &double_weak)
+				.await
+				.head
+				.starts_with("HTTP/1.1 200")
+		);
+		let split_headers = format!(
+			"GET /pkg/stencil_tern_web_bg.wasm HTTP/1.1\r\nIf-None-Match: \
+			 \"other\"\r\nIf-None-Match: {tag}\r\n\r\n"
+		);
+		assert!(
+			shell_response(&shell, &split_headers)
+				.await
+				.head
+				.starts_with("HTTP/1.1 304")
+		);
+		let glue = shell_response(&shell, "HEAD /pkg/stencil_tern_web.js HTTP/1.1\r\n\r\n").await;
+		assert!(
+			glue
+				.head
+				.contains(&format!("ETag: \"{}\"\r\n", shell.glue_sha256))
+		);
+		assert!(glue.body.is_none());
+	}
+
+	#[test]
+	fn a_kept_client_is_only_downloaded_again_when_it_no_longer_matches() {
+		let (glue, wasm) = (b"glue".as_slice(), b"\0asm".as_slice());
+		let dir = "/web/tern/1.2.3";
+		let release = web_release(glue, wasm);
+		let (base, routes) = build_service(release.clone());
+		let cache = tempfile::tempdir().expect("a directory");
+		let kept = cache.path().join("tern-1.2.3");
+		fetch_shell(&base, "1.2.3", Some(cache.path())).expect("downloaded");
+		assert_eq!(fs::read(kept.join(WASM)).expect("kept"), wasm);
+		assert_eq!(fs::read(kept.join(GLUE)).expect("kept"), glue);
+
+		// The build service lists the files but no longer serves them.
+		routes.lock().remove(&format!("{dir}/{WASM}"));
+		routes.lock().remove(&format!("{dir}/{GLUE}"));
+		let shell = fetch_shell(&base, "1.2.3", Some(cache.path())).expect("from the cache");
+		assert_eq!((&shell.glue[..], &shell.wasm[..]), (glue, wasm));
+
+		// A changed copy on disk is never served: it is downloaded again.
+		fs::write(kept.join(WASM), b"\0asn").expect("tampered");
+		assert!(matches!(
+			fetch_shell(&base, "1.2.3", Some(cache.path())),
+			Err(signed::Refusal::Fetch(_))
+		));
+		routes.lock().extend(release);
+		let shell = fetch_shell(&base, "1.2.3", Some(cache.path())).expect("downloaded again");
+		assert_eq!(&shell.wasm[..], wasm);
+		assert_eq!(fs::read(kept.join(WASM)).expect("kept"), wasm);
+	}
+
+	/// A build service nothing answers at (port 1 is reserved).
+	const DOWN: &str = "http://127.0.0.1:1";
+
+	#[test]
+	fn a_kept_client_serves_while_the_build_service_cannot_be_reached_but_only_while_it_verifies() {
+		let (glue, wasm) = (b"glue".as_slice(), b"\0asm".as_slice());
+		let (base, routes) = build_service(web_release(glue, wasm));
+		let cache = tempfile::tempdir().expect("a directory");
+		let kept = cache.path().join("tern-1.2.3");
+		fetch_shell(&base, "1.2.3", Some(cache.path())).expect("downloaded");
+		let shell = fetch_shell(DOWN, "1.2.3", Some(cache.path())).expect("kept");
+		assert_eq!((&shell.glue[..], &shell.wasm[..]), (glue, wasm));
+		assert!(
+			matches!(fetch_shell(DOWN, "1.2.4", Some(cache.path())), Err(signed::Refusal::Fetch(_))),
+			"a release's copy serves no other release"
+		);
+		routes.lock().clear();
+		assert_eq!(
+			fetch_shell(&base, "1.2.3", Some(cache.path())).err(),
+			Some(signed::Refusal::Absent),
+			"a release the build service no longer has is not served"
+		);
+
+		let manifest = fs::read(kept.join(CACHED_MANIFEST)).expect("kept");
+		let forged = String::from_utf8(manifest.clone())
+			.expect("text")
+			.replace(&shell.wasm_sha256, &"0".repeat(64));
+		fs::write(kept.join(CACHED_MANIFEST), forged).expect("forged");
+		assert!(
+			matches!(fetch_shell(DOWN, "1.2.3", Some(cache.path())), Err(signed::Refusal::Fetch(_))),
+			"a manifest its signature doesn't verify is not served"
+		);
+		fs::write(kept.join(CACHED_MANIFEST), manifest).expect("restored");
+		fs::remove_file(kept.join(CACHED_SIGNATURE)).expect("removed");
+		assert!(matches!(
+			fetch_shell(DOWN, "1.2.3", Some(cache.path())),
+			Err(signed::Refusal::Fetch(_))
+		));
+
+		// Restore cache, then corrupt or remove the wasm while offline.
+		routes.lock().extend(web_release(glue, wasm));
+		fetch_shell(&base, "1.2.3", Some(cache.path())).expect("restored");
+		fs::write(kept.join(WASM), b"\0asn").expect("tampered");
+		assert!(
+			matches!(fetch_shell(DOWN, "1.2.3", Some(cache.path())), Err(signed::Refusal::Fetch(_))),
+			"a tampered cached wasm is not served offline"
+		);
+		fs::remove_file(kept.join(WASM)).expect("removed");
+		assert!(
+			matches!(fetch_shell(DOWN, "1.2.3", Some(cache.path())), Err(signed::Refusal::Fetch(_))),
+			"a missing cached wasm is not served offline"
+		);
+	}
+
+	#[test]
+	fn manifest_is_not_written_when_keeping_a_file_fails() {
+		let (base, _routes) = build_service(web_release(b"glue", b"\0asm"));
+		let cache = tempfile::tempdir().expect("a directory");
+		let kept = cache.path().join("tern-1.2.3");
+		// A directory at the wasm's path makes rename fail.
+		fs::create_dir_all(kept.join(WASM)).expect("blocker");
+		let shell = fetch_shell(&base, "1.2.3", Some(cache.path())).expect("shell still serves");
+		assert_eq!(&shell.wasm[..], b"\0asm");
+		assert!(!kept.join(CACHED_MANIFEST).exists(), "manifest waits for files");
+		assert!(!kept.join(CACHED_SIGNATURE).exists(), "signature waits for files");
+	}
+
+	#[test]
+	fn keeping_a_release_removes_only_other_releases_not_kept_for_a_week() {
+		let (base, _routes) = build_service(web_release(b"glue", b"\0asm"));
+		let cache = tempfile::tempdir().expect("a directory");
+		for release in ["tern-1.2.1", "tern-1.2.2", "tern-1.2.4"] {
+			fs::create_dir_all(cache.path().join(release)).expect("a release");
+			fs::write(cache.path().join(release).join(CACHED_MANIFEST), b"m").expect("a manifest");
+		}
+		let week_ago = std::time::SystemTime::now() - CACHE_KEEP - Duration::from_secs(60);
+		File::options()
+			.write(true)
+			.open(cache.path().join("tern-1.2.1").join(CACHED_MANIFEST))
+			.and_then(|file| file.set_modified(week_ago))
+			.expect("aged");
+		let future = std::time::SystemTime::now() + Duration::from_secs(3600);
+		File::options()
+			.write(true)
+			.open(cache.path().join("tern-1.2.4").join(CACHED_MANIFEST))
+			.and_then(|file| file.set_modified(future))
+			.expect("future");
+		fs::create_dir_all(cache.path().join("fonts")).expect("not a release");
+		fs::write(cache.path().join("tern-notes"), b"a file").expect("not a directory");
+		fetch_shell(&base, "1.2.3", Some(cache.path())).expect("downloaded");
+		let names = |dir: &Path| {
+			let mut names: Vec<String> = fs::read_dir(dir)
+				.expect("a directory")
+				.map(|entry| {
+					entry
+						.expect("an entry")
+						.file_name()
+						.into_string()
+						.expect("utf-8")
+				})
+				.collect();
+			names.sort();
+			names
+		};
+		assert_eq!(names(cache.path()), [
+			"fonts",
+			"tern-1.2.2",
+			"tern-1.2.3",
+			"tern-1.2.4",
+			"tern-notes"
+		]);
+		assert_eq!(
+			names(&cache.path().join("tern-1.2.3")),
+			[GLUE, WASM, CACHED_MANIFEST, CACHED_SIGNATURE],
+			"no staged files left"
+		);
+	}
+
+	#[test]
+	fn warming_populates_the_shell_and_coordinates_with_requests() {
+		// A failed warm with no waiters lets the next request retry at once.
+		let (base, routes) = build_service(HashMap::new());
+		let source = ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600));
+		source.warm();
+		routes.lock().extend(web_release(b"glue", b"\0asm"));
+		assert_eq!(&source.get().expect("retried at once").wasm[..], b"\0asm");
+
+		// A successful warm serves later requests without touching the server.
+		let (base, routes) = build_service(web_release(b"glue", b"\0asm"));
+		let source = ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600));
+		source.warm();
+		routes.lock().clear();
+		assert_eq!(&source.get().expect("warmed").wasm[..], b"\0asm");
+
+		// A request waiting on a failing warm receives that failure without
+		// repeating it.
+		let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+		let base = format!("http://{}", listener.local_addr().expect("addr"));
+		let requests = Arc::new(AtomicUsize::new(0));
+		let (started_tx, started_rx) = flume::bounded(1);
+		let (release_tx, release_rx) = flume::bounded(1);
+		let hits = Arc::clone(&requests);
+		stencil_thread::Builder::new("gated-build-service", stencil_thread::Qos::User)
+			.spawn(move || {
+				use std::io::BufRead as _;
+				for stream in listener.incoming().flatten() {
+					let mut reader = std::io::BufReader::new(&stream);
+					let mut line = String::new();
+					while reader.read_line(&mut line).is_ok_and(|n| n > 2) {}
+					if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+						let _ = started_tx.send(());
+						let _ = release_rx.recv();
+					}
+					let _ = (&stream)
+						.write_all(b"HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+				}
+			})
+			.expect("spawn");
+		let source = Arc::new(ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600)));
+		let warmer = Arc::clone(&source);
+		let warm_thread = stencil_thread::Builder::new("warm-test", stencil_thread::Qos::User)
+			.spawn(move || warmer.warm())
+			.expect("spawn");
+		started_rx.recv().expect("warm in flight");
+		let getter = Arc::clone(&source);
+		let get_thread = stencil_thread::Builder::new("get-test", stencil_thread::Qos::User)
+			.spawn(move || getter.get().is_err())
+			.expect("spawn");
+		while source.waiters.load(Ordering::Acquire) == 0 {
+			thread::yield_now();
+		}
+		release_tx.send(()).expect("release");
+		warm_thread.join().expect("warm joined");
+		assert!(get_thread.join().expect("get joined"));
+		assert_eq!(requests.load(Ordering::SeqCst), 1, "waiting request reused warm's failure");
 	}
 
 	#[test]
 	fn a_failed_shell_is_retried_after_the_backoff_and_a_verified_one_kept() {
 		let (base, routes) = build_service(HashMap::new());
-		let mut source = ShellSource::new(base, "1.2.3", Duration::from_secs(3600));
+		let mut source = ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600));
 		let why = source.get().err().expect("no manifest yet");
 		assert!(
 			std::str::from_utf8(&why)
