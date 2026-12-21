@@ -71,6 +71,7 @@ mod ws;
 use std::os::unix::fs::PermissionsExt as _;
 use std::{
 	collections::HashMap,
+	ffi::OsStr,
 	fs::{self, File},
 	io::{self, Read as _, Write as _},
 	net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
@@ -353,21 +354,9 @@ fn serve_main(args: &[String]) -> ExitCode {
 		pending: AtomicUsize::new(0),
 		fonts: fonts::Fonts::new(),
 	});
-	if matches!(server.client, Client::Shell(_)) {
+	if let Client::Shell(source) = &server.client {
 		// The client is there, and kept on disk, before the first browser asks.
-		let server = Arc::clone(&server);
-		let started = stencil_thread::blocking::run_long(
-			"tern-web-client",
-			stencil_thread::Qos::User,
-			move || {
-				if let Client::Shell(source) = &server.client {
-					source.warm();
-				}
-			},
-		);
-		if let Err(error) = started {
-			tracing::warn!(%error, "cannot get the web client ahead of the first request");
-		}
+		source.warm();
 	}
 	let (done, stopped) = flume::bounded(1);
 	stencil_os::io(stencil_thread::Qos::User).spawn(async move {
@@ -416,12 +405,13 @@ enum Client {
 	Dir(PathBuf),
 	/// The shell built into this executable, completed from this release's
 	/// files on the build service (warmed on startup or fetched on request).
-	Shell(Box<ShellSource>),
+	Shell(Arc<ShellSource>),
 }
 
 /// This release's built-in shell on the build service: warmed on startup (or
-/// got on request) and kept once verified; after a failure, its reason answers
-/// until `retry` has passed since the attempt, then a request tries again.
+/// got on request) on a `run_long` thread and kept once verified; after a
+/// failure, its reason answers until `retry` has passed since the attempt,
+/// then a request tries again.
 struct ShellSource {
 	/// The build service.
 	base:    String,
@@ -434,11 +424,17 @@ struct ShellSource {
 	retry:   Duration,
 	/// The verified shell.
 	shell:   OnceLock<Shell>,
-	/// Requests currently waiting on `failed` for an in-flight attempt.
-	waiters: AtomicUsize,
-	/// When the last attempt failed and the answer saying why; held while an
-	/// attempt runs, so requests meanwhile wait for its outcome.
-	failed:  parking_lot::Mutex<Option<(Instant, Bytes)>>,
+	/// Whether a `run_long` attempt is in flight (with async waiters) or idle
+	/// with the last failure.
+	state:   parking_lot::Mutex<ShellState>,
+}
+
+/// The state of [`ShellSource`]'s shell fetch.
+enum ShellState {
+	/// No attempt is running; holds the last refusal and when it finished.
+	Idle(Option<(Instant, Bytes)>),
+	/// One `run_long` attempt is running; each channel receives its outcome.
+	Fetching(Vec<flume::Sender<Result<(), Bytes>>>),
 }
 
 /// The built-in shell of a release: its page, the wasm link pinned to the
@@ -461,7 +457,7 @@ impl Client {
 	/// in a development build the directory `just tern-web` builds.
 	fn builtin() -> Self {
 		if cfg!(stencil_shipping) {
-			Self::Shell(Box::new(ShellSource::new(
+			Self::Shell(Arc::new(ShellSource::new(
 				crate::update::build_url(),
 				crate::VERSION,
 				cache_root(),
@@ -532,8 +528,7 @@ impl ShellSource {
 			cache,
 			retry,
 			shell: OnceLock::new(),
-			waiters: AtomicUsize::new(0),
-			failed: parking_lot::Mutex::new(None),
+			state: parking_lot::Mutex::new(ShellState::Idle(None)),
 		}
 	}
 
@@ -549,60 +544,154 @@ impl ShellSource {
 		Bytes::from(format!("{message}\n"))
 	}
 
-	/// Gets the shell ahead of the first request, as `serve` starts: a failure
-	/// is only logged when no request is already waiting, so a later request
-	/// tries again at once, while a waiting request gets the refusal without
-	/// repeating the attempt immediately.
-	fn warm(&self) {
+	/// Starts getting the shell ahead of the first request on a `run_long`
+	/// thread, as `serve` starts: a failure is only logged when no request
+	/// waited on it, so a later request tries again at once, while waiting
+	/// requests get the refusal without repeating the attempt immediately.
+	fn warm(self: &Arc<Self>) {
 		if self.shell.get().is_some() {
 			return;
 		}
-		let mut failed = self.failed.lock();
-		if self.shell.get().is_some() {
-			return;
+		{
+			let mut state = self.state.lock();
+			if self.shell.get().is_some() || matches!(*state, ShellState::Fetching(_)) {
+				return;
+			}
+			*state = ShellState::Fetching(Vec::new());
 		}
-		match fetch_shell(&self.base, self.version, self.cache.as_deref()) {
-			Ok(shell) => {
-				*failed = None;
-				self.shell.get_or_init(|| shell);
+		let source = Arc::clone(self);
+		if let Err(error) = stencil_thread::blocking::run_long(
+			"tern-web-client",
+			stencil_thread::Qos::User,
+			move || {
+				source.run_attempt(true);
 			},
-			Err(error) if self.waiters.load(Ordering::Acquire) > 0 => {
-				let answer = self.refusal(&error);
-				*failed = Some((Instant::now(), answer));
-			},
-			Err(error) => tracing::info!(%error, "built-in web client not got yet"),
+		) {
+			self.abort_start(&error);
+			tracing::warn!(%error, "cannot get the web client ahead of the first request");
 		}
 	}
 
-	/// The shell ([`fetch_shell`]), or the answer to a request for the client
-	/// saying why there is none, which the operator's log says too when an
-	/// attempt fails.
-	fn get(&self) -> Result<&Shell, Bytes> {
-		if let Some(shell) = self.shell.get() {
-			return Ok(shell);
+	/// The shell ([`fetch_shell`]), awaiting an in-flight `run_long` download
+	/// without holding a blocking-pool thread, or the browser-facing refusal.
+	async fn get_async(self: &Arc<Self>) -> Result<&Shell, Bytes> {
+		if let Some(rx) = self.acquire()? {
+			rx.recv_async()
+				.await
+				.map_err(|_| Bytes::from_static(b"No web client here: the download stopped.\n"))??;
 		}
-		self.waiters.fetch_add(1, Ordering::AcqRel);
-		let mut failed = self.failed.lock();
-		self.waiters.fetch_sub(1, Ordering::AcqRel);
-		// Got while this request waited for another's attempt.
-		if let Some(shell) = self.shell.get() {
-			return Ok(shell);
+		Ok(self.shell.get().expect("verified before waking waiters"))
+	}
+
+	/// Synchronous wrapper around [`Self::acquire`] for tests.
+	#[cfg(test)]
+	fn get(self: &Arc<Self>) -> Result<&Shell, Bytes> {
+		if let Some(rx) = self.acquire()? {
+			rx.recv()
+				.map_err(|_| Bytes::from_static(b"No web client here: the download stopped.\n"))??;
 		}
-		if let Some((at, why)) = &*failed
-			&& at.elapsed() < self.retry
-		{
-			return Err(why.clone());
+		Ok(self.shell.get().expect("verified before waking waiters"))
+	}
+
+	/// Returns `Ok(None)` when the shell is already verified, `Ok(Some(rx))` to
+	/// wait for an in-flight (or freshly started) `run_long` attempt, or
+	/// `Err(why)` while in backoff.
+	fn acquire(self: &Arc<Self>) -> Result<Option<flume::Receiver<Result<(), Bytes>>>, Bytes> {
+		if self.shell.get().is_some() {
+			return Ok(None);
 		}
-		match fetch_shell(&self.base, self.version, self.cache.as_deref()) {
-			Ok(shell) => {
-				*failed = None;
-				Ok(self.shell.get_or_init(|| shell))
+		let rx = {
+			let mut state = self.state.lock();
+			if self.shell.get().is_some() {
+				return Ok(None);
+			}
+			match &mut *state {
+				ShellState::Fetching(waiters) => {
+					let (tx, rx) = flume::bounded(1);
+					waiters.push(tx);
+					return Ok(Some(rx));
+				},
+				ShellState::Idle(Some((at, why))) if at.elapsed() < self.retry => {
+					return Err(why.clone());
+				},
+				ShellState::Idle(_) => {
+					let (tx, rx) = flume::bounded(1);
+					*state = ShellState::Fetching(vec![tx]);
+					rx
+				},
+			}
+		};
+		let source = Arc::clone(self);
+		if let Err(error) = stencil_thread::blocking::run_long(
+			"tern-web-client",
+			stencil_thread::Qos::User,
+			move || {
+				source.run_attempt(false);
 			},
-			Err(why) => {
-				let answer = self.refusal(&why);
-				*failed = Some((Instant::now(), answer.clone()));
-				Err(answer)
-			},
+		) {
+			self.abort_start(&error);
+		}
+		Ok(Some(rx))
+	}
+
+	/// Resets `Fetching` if spawning the `run_long` thread failed, waking any
+	/// waiters that joined in the meantime.
+	fn abort_start(&self, error: &io::Error) {
+		let waiters = {
+			let mut state = self.state.lock();
+			match std::mem::replace(&mut *state, ShellState::Idle(None)) {
+				ShellState::Fetching(waiters) => waiters,
+				ShellState::Idle(_) => Vec::new(),
+			}
+		};
+		let answer = Bytes::from(format!("No web client here: {error}\n"));
+		for waiter in waiters {
+			let _ = waiter.send(Err(answer.clone()));
+		}
+	}
+
+	/// Runs one [`fetch_shell`] on a `run_long` thread and wakes every waiter.
+	fn run_attempt(&self, warm: bool) {
+		// If `fetch_shell` ever panics, leave no waiter parked in `Fetching`.
+		struct Reset<'a>(&'a ShellSource, bool);
+		impl Drop for Reset<'_> {
+			fn drop(&mut self) {
+				if self.1 {
+					let mut state = self.0.state.lock();
+					if matches!(*state, ShellState::Fetching(_)) {
+						*state = ShellState::Idle(None);
+					}
+				}
+			}
+		}
+		let mut reset = Reset(self, true);
+		let fetched = fetch_shell(&self.base, self.version, self.cache.as_deref());
+		let (outcome, waiters) = {
+			let mut state = self.state.lock();
+			let waiters = match std::mem::replace(&mut *state, ShellState::Idle(None)) {
+				ShellState::Fetching(waiters) => waiters,
+				ShellState::Idle(_) => Vec::new(),
+			};
+			let outcome = match fetched {
+				Ok(shell) => {
+					self.shell.get_or_init(|| shell);
+					Ok(())
+				},
+				Err(error) if warm && waiters.is_empty() => {
+					tracing::info!(%error, "built-in web client not got yet");
+					Ok(())
+				},
+				Err(error) => {
+					let answer = self.refusal(&error);
+					*state = ShellState::Idle(Some((Instant::now(), answer.clone())));
+					Err(answer)
+				},
+			};
+			reset.1 = false;
+			(outcome, waiters)
+		};
+		for waiter in waiters {
+			let _ = waiter.send(outcome.clone());
 		}
 	}
 }
@@ -648,6 +737,7 @@ fn fetch_shell(base: &str, version: &str, cache: Option<&Path>) -> Result<Shell,
 			&& (!wasm_new || keep(dir, &wasm_file.name, &wasm));
 		if kept_files && keep(dir, CACHED_SIGNATURE, &signature) && keep(dir, CACHED_MANIFEST, &bytes)
 		{
+			sweep_staged(dir, ".", None);
 			prune(dir, CACHE_KEEP);
 		}
 	}
@@ -730,6 +820,7 @@ fn keep(dir: &Path, name: &str, bytes: &[u8]) -> bool {
 	let staged = dir.join(format!(".{name}.{}", std::process::id()));
 	let write = || -> io::Result<()> {
 		fs::create_dir_all(dir)?;
+		sweep_staged(dir, &format!(".{name}."), staged.file_name());
 		let mut file = File::create(&staged)?;
 		file.write_all(bytes)?;
 		file.sync_all()?;
@@ -742,6 +833,27 @@ fn keep(dir: &Path, name: &str, bytes: &[u8]) -> bool {
 		return false;
 	}
 	true
+}
+
+/// Removes leftover staged files (`.<name>.<pid>`) in `dir` whose name starts
+/// with `prefix` (other than `skip`), left behind if a prior process died
+/// before renaming.
+fn sweep_staged(dir: &Path, prefix: &str, skip: Option<&OsStr>) {
+	let Ok(entries) = fs::read_dir(dir) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		let name = entry.file_name();
+		if skip.is_some_and(|own| name == own) {
+			continue;
+		}
+		let staged = name
+			.to_str()
+			.is_some_and(|s| s.starts_with(prefix) && s.len() > prefix.len());
+		if staged && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+			let _ = fs::remove_file(entry.path());
+		}
+	}
 }
 
 /// Removes the other releases beside `dir` whose manifest (else directory)
@@ -1121,28 +1233,34 @@ async fn handle(server: Arc<Server>, stream: TcpStream, pending: Pending) -> io:
 		return upgrade(server, head, reader, out, peer, local, pending).await;
 	}
 	drop(pending);
-	let response = stencil_os::unblock(stencil_thread::Qos::User, move || {
-		match (head.method.as_str(), head.path.as_str()) {
-			("GET" | "HEAD", path) if path == "/fonts" || path.starts_with("/fonts/") => {
-				Ok(fonts::serve(&server, &head, peer, local))
-			},
-			("GET" | "HEAD", _) => {
-				if let Some(manifest) = boot_manifest(&head) {
-					return Ok(manifest);
-				}
+	let response = match (head.method.as_str(), head.path.as_str()) {
+		("GET" | "HEAD", path) if path == "/fonts" || path.starts_with("/fonts/") => {
+			stencil_os::unblock(stencil_thread::Qos::User, move || {
+				fonts::serve(&server, &head, peer, local)
+			})
+			.await
+			.map_err(io::Error::other)?
+		},
+		("GET" | "HEAD", _) => {
+			if let Some(manifest) = boot_manifest(&head) {
+				manifest
+			} else {
 				match &server.client {
-					Client::Dir(root) => serve_file(root, &head),
-					Client::Shell(source) => Ok(match source.get() {
+					Client::Dir(root) => {
+						let root = root.clone();
+						stencil_os::unblock(stencil_thread::Qos::User, move || serve_file(&root, &head))
+							.await
+							.map_err(io::Error::other)??
+					},
+					Client::Shell(source) => match source.get_async().await {
 						Ok(shell) => serve_shell(shell, &head),
 						Err(why) => respond("404 Not Found", "", why),
-					}),
+					},
 				}
-			},
-			_ => Ok(respond("405 Method Not Allowed", "Allow: GET, HEAD\r\n", "GET only\n")),
-		}
-	})
-	.await
-	.map_err(io::Error::other)??;
+			}
+		},
+		_ => respond("405 Method Not Allowed", "Allow: GET, HEAD\r\n", "GET only\n"),
+	};
 	response.write(&mut out).await
 }
 
@@ -2035,6 +2153,13 @@ mod tests {
 			.expect("future");
 		fs::create_dir_all(cache.path().join("fonts")).expect("not a release");
 		fs::write(cache.path().join("tern-notes"), b"a file").expect("not a directory");
+		// Orphaned staged files left by a crashed previous process are cleaned
+		// up.
+		let own = cache.path().join("tern-1.2.3");
+		fs::create_dir_all(&own).expect("own dir");
+		fs::write(own.join(format!(".{WASM}.99999")), b"partial").expect("orphan wasm");
+		fs::write(own.join(format!(".{CACHED_MANIFEST}.99999")), b"partial")
+			.expect("orphan manifest");
 		fetch_shell(&base, "1.2.3", Some(cache.path())).expect("downloaded");
 		let names = |dir: &Path| {
 			let mut names: Vec<String> = fs::read_dir(dir)
@@ -2064,24 +2189,32 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn warming_populates_the_shell_and_coordinates_with_requests() {
+	#[tokio::test(flavor = "current_thread")]
+	async fn warming_populates_the_shell_and_coordinates_with_requests() {
+		let wait_idle = |source: &ShellSource| {
+			while !matches!(*source.state.lock(), ShellState::Idle(_)) {
+				thread::yield_now();
+			}
+		};
+
 		// A failed warm with no waiters lets the next request retry at once.
 		let (base, routes) = build_service(HashMap::new());
-		let source = ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600));
+		let source = Arc::new(ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600)));
 		source.warm();
+		wait_idle(&source);
 		routes.lock().extend(web_release(b"glue", b"\0asm"));
-		assert_eq!(&source.get().expect("retried at once").wasm[..], b"\0asm");
+		assert_eq!(&source.get_async().await.expect("retried at once").wasm[..], b"\0asm");
 
 		// A successful warm serves later requests without touching the server.
 		let (base, routes) = build_service(web_release(b"glue", b"\0asm"));
-		let source = ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600));
+		let source = Arc::new(ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600)));
 		source.warm();
+		wait_idle(&source);
 		routes.lock().clear();
-		assert_eq!(&source.get().expect("warmed").wasm[..], b"\0asm");
+		assert_eq!(&source.get_async().await.expect("warmed").wasm[..], b"\0asm");
 
-		// A request waiting on a failing warm receives that failure without
-		// repeating it.
+		// Concurrent async requests waiting on a failing warm receive that
+		// failure without repeating the attempt.
 		let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
 		let base = format!("http://{}", listener.local_addr().expect("addr"));
 		let requests = Arc::new(AtomicUsize::new(0));
@@ -2105,28 +2238,20 @@ mod tests {
 			})
 			.expect("spawn");
 		let source = Arc::new(ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600)));
-		let warmer = Arc::clone(&source);
-		let warm_thread = stencil_thread::Builder::new("warm-test", stencil_thread::Qos::User)
-			.spawn(move || warmer.warm())
-			.expect("spawn");
+		source.warm();
 		started_rx.recv().expect("warm in flight");
-		let getter = Arc::clone(&source);
-		let get_thread = stencil_thread::Builder::new("get-test", stencil_thread::Qos::User)
-			.spawn(move || getter.get().is_err())
-			.expect("spawn");
-		while source.waiters.load(Ordering::Acquire) == 0 {
-			thread::yield_now();
-		}
+		let first = source.acquire().expect("waiter").expect("in flight");
+		let second = source.acquire().expect("waiter").expect("in flight");
 		release_tx.send(()).expect("release");
-		warm_thread.join().expect("warm joined");
-		assert!(get_thread.join().expect("get joined"));
-		assert_eq!(requests.load(Ordering::SeqCst), 1, "waiting request reused warm's failure");
+		assert!(first.recv_async().await.expect("outcome").is_err());
+		assert!(second.recv_async().await.expect("outcome").is_err());
+		assert_eq!(requests.load(Ordering::SeqCst), 1, "waiting requests reused warm's failure");
 	}
 
 	#[test]
 	fn a_failed_shell_is_retried_after_the_backoff_and_a_verified_one_kept() {
 		let (base, routes) = build_service(HashMap::new());
-		let mut source = ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600));
+		let mut source = Arc::new(ShellSource::new(base, "1.2.3", None, Duration::from_secs(3600)));
 		let why = source.get().err().expect("no manifest yet");
 		assert!(
 			std::str::from_utf8(&why)
@@ -2135,7 +2260,10 @@ mod tests {
 		);
 		routes.lock().extend(web_release(b"glue", b"wasm"));
 		assert_eq!(source.get().err(), Some(why), "within the backoff the failure answers");
-		source.retry = Duration::ZERO;
+		while Arc::strong_count(&source) > 1 {
+			thread::yield_now();
+		}
+		Arc::get_mut(&mut source).expect("unique").retry = Duration::ZERO;
 		assert_eq!(&source.get().expect("retried").glue[..], b"glue");
 		routes.lock().clear();
 		assert_eq!(&source.get().expect("kept").glue[..], b"glue");
